@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .db import Database, add_event, utc_now
 
@@ -173,8 +173,27 @@ class DutyService:
             )
         ]
 
-    def setup(self, rooms: Iterable[str], doors: Iterable[DoorRef]) -> dict[str, Any]:
-        """批量录入房间与门：整批一个事务、一次范围变更入账。"""
+    def setup(
+        self,
+        rooms: Iterable[str],
+        doors: Iterable[DoorRef],
+        prep_hook: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """批量录入房间与门：整批一个事务、一次范围变更入账。
+
+        为避免「批内每开一扇门就重读一次全馆」，处理拆成两段：
+
+        1. **准备段（不持有写事务）**：只做请求自身的校验并读一次现状做快速
+           冲突预判。这段时间数据库不被本请求占用，巡查组照常报门、领单、核销，
+           包括本批涉及的已有房间。``prep_hook``（仅测试用）会在准备段结束、
+           写事务开始前被调用，用来模拟这段时间内的并发上报。
+        2. **入账段（一个 ``BEGIN IMMEDIATE`` 事务）**：按当时的门况与房间状态
+           重新核对全部冲突（准备段期间若拟新增的房号 / 门被别人先录入，按原
+           冲突规则整批退回，其他已入账上报保留），随后插入全部房间与门，并把
+           「开门连通且含待查房的片区」**一次性**整片重置为待查 —— 连通与返巡
+           的全馆扫描次数固定，不随批内门数增长。最后只记一次范围版本变更、
+           一次性作废所有未完成单、写一笔账。
+        """
         room_codes = list(rooms)
         door_refs = list(doors)
         if not room_codes and not door_refs:
@@ -188,7 +207,17 @@ class DutyService:
         if duplicated:
             raise _conflict("room_exists", f"房间号在请求中重复：{', '.join(duplicated)}")
 
+        # 准备段：只读、不加写锁，巡查组在此期间仍可正常上报。
+        with self.db.read() as conn:
+            existing = self._room_codes(conn)
+        early_clashes = [code for code in room_codes if code in existing]
+        if early_clashes:
+            raise _conflict("room_exists", f"房间已存在：{', '.join(early_clashes)}")
+        if prep_hook is not None:
+            prep_hook()
+
         with self.db.write() as conn:
+            # 入账时按当时的门况与房间状态重新核对：准备段内别人可能已先录入。
             existing = self._room_codes(conn)
             clashes = [code for code in room_codes if code in existing]
             if clashes:
@@ -232,8 +261,9 @@ class DutyService:
                         "is_open": bool(door.is_open),
                     }
                 )
-                if door.is_open:
-                    self._merge_components(conn, door.room_a)
+
+            # 全部门落库后只做一次全馆连通/返巡计算，扫描次数与批内门数无关。
+            self._reconcile_open_components(conn)
 
             scope = self._apply_scope_change(
                 conn, "setup", {"rooms": room_codes, "doors": inserted_doors}
@@ -351,6 +381,39 @@ class DutyService:
             )
             return component
         return []
+
+    def _reconcile_open_components(self, conn: sqlite3.Connection) -> list[str]:
+        """批录入后的一次性返巡计算。
+
+        全部门落库后只做**两次固定的全馆读取**（房间状态一次、开门边一次），
+        在内存里跑一遍连通分量：任一片区只要含待查房，整片（含已清空房）都
+        转回 ``pending``；纯清空片区与关门隔出的房间不动。扫描次数与批内门数
+        无关。
+
+        与逐扇开门调用 :meth:`_merge_components` 等价：系统稳态下每个开门连通
+        片区的房间状态是同质的（全待查或全清空）——开门只可能把同质片区合并，
+        合并后若含待查则整片待查，因此一次性按「含待查即整片待查」归并，与
+        逐扇增量归并结果一致。
+        """
+        statuses = self._statuses(conn)
+        adjacency = self._open_adjacency(conn)
+        to_reset: set[str] = set()
+        seen: set[str] = set()
+        for code in sorted(statuses):
+            if code in seen:
+                continue
+            component = self._component(adjacency, code)
+            seen.update(component)
+            if any(statuses.get(c) == PENDING for c in component):
+                to_reset.update(
+                    c for c in component if statuses.get(c) == CLEARED
+                )
+        if to_reset:
+            conn.executemany(
+                "UPDATE rooms SET status = ? WHERE code = ?",
+                [(PENDING, code) for code in sorted(to_reset)],
+            )
+        return sorted(to_reset)
 
     # ------------------------------------------------------------------ #
     # 巡查单
